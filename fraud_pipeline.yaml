@@ -1,0 +1,472 @@
+# PIPELINE DEFINITION
+# Name: fraud-detection-pipeline
+# Description: End-to-end fraud detection with conditional deploy + retries.
+# Inputs:
+#    auc_threshold: float [Default: 0.8]
+#    data_path: str [Default: '/data/train_transaction.csv']
+#    model_type: str [Default: 'xgboost']
+components:
+  comp-condition-1:
+    dag:
+      tasks:
+        deploy-op:
+          cachingOptions:
+            enableCache: true
+          componentRef:
+            name: comp-deploy-op
+          inputs:
+            parameters:
+              auc:
+                componentInputParameter: pipelinechannel--evaluate-op-Output
+          taskInfo:
+            name: deploy-op
+    inputDefinitions:
+      parameters:
+        pipelinechannel--auc_threshold:
+          parameterType: NUMBER_DOUBLE
+        pipelinechannel--evaluate-op-Output:
+          parameterType: NUMBER_DOUBLE
+  comp-deploy-op:
+    executorLabel: exec-deploy-op
+    inputDefinitions:
+      parameters:
+        auc:
+          parameterType: NUMBER_DOUBLE
+    outputDefinitions:
+      parameters:
+        Output:
+          parameterType: STRING
+  comp-evaluate-op:
+    executorLabel: exec-evaluate-op
+    inputDefinitions:
+      artifacts:
+        model_in:
+          artifactType:
+            schemaTitle: system.Model
+            schemaVersion: 0.0.1
+    outputDefinitions:
+      parameters:
+        Output:
+          parameterType: NUMBER_DOUBLE
+  comp-ingest-op:
+    executorLabel: exec-ingest-op
+    inputDefinitions:
+      parameters:
+        data_path:
+          parameterType: STRING
+    outputDefinitions:
+      artifacts:
+        out_csv:
+          artifactType:
+            schemaTitle: system.Dataset
+            schemaVersion: 0.0.1
+  comp-preprocess-op:
+    executorLabel: exec-preprocess-op
+    inputDefinitions:
+      artifacts:
+        in_csv:
+          artifactType:
+            schemaTitle: system.Dataset
+            schemaVersion: 0.0.1
+    outputDefinitions:
+      artifacts:
+        out_npz:
+          artifactType:
+            schemaTitle: system.Dataset
+            schemaVersion: 0.0.1
+  comp-train-op:
+    executorLabel: exec-train-op
+    inputDefinitions:
+      artifacts:
+        in_npz:
+          artifactType:
+            schemaTitle: system.Dataset
+            schemaVersion: 0.0.1
+      parameters:
+        model_type:
+          defaultValue: xgboost
+          isOptional: true
+          parameterType: STRING
+    outputDefinitions:
+      artifacts:
+        model_out:
+          artifactType:
+            schemaTitle: system.Model
+            schemaVersion: 0.0.1
+  comp-validate-op:
+    executorLabel: exec-validate-op
+    inputDefinitions:
+      artifacts:
+        in_csv:
+          artifactType:
+            schemaTitle: system.Dataset
+            schemaVersion: 0.0.1
+    outputDefinitions:
+      parameters:
+        Output:
+          parameterType: STRUCT
+deploymentSpec:
+  executors:
+    exec-deploy-op:
+      container:
+        args:
+        - --executor_input
+        - '{{$}}'
+        - --function_to_execute
+        - deploy_op
+        command:
+        - sh
+        - -c
+        - "\nif ! [ -x \"$(command -v pip)\" ]; then\n    python3 -m ensurepip ||\
+          \ python3 -m ensurepip --user || apt-get install python3-pip\nfi\n\nPIP_DISABLE_PIP_VERSION_CHECK=1\
+          \ python3 -m pip install --quiet --no-warn-script-location 'kfp==2.16.0'\
+          \ '--no-deps' 'typing-extensions>=3.7.4,<5; python_version<\"3.9\"' && \"\
+          $0\" \"$@\"\n"
+        - sh
+        - -ec
+        - 'program_path=$(mktemp -d)
+
+
+          printf "%s" "$0" > "$program_path/ephemeral_component.py"
+
+          _KFP_RUNTIME=true python3 -m kfp.dsl.executor_main                         --component_module_path                         "$program_path/ephemeral_component.py"                         "$@"
+
+          '
+        - "\nimport kfp\nfrom kfp import dsl\nfrom kfp.dsl import *\nfrom typing import\
+          \ *\n\ndef deploy_op(auc: float) -> str:\n    \"\"\"Task: Conditional deployment.\
+          \ Only runs if AUC passes the gate.\"\"\"\n    print(f\"Deploying model\
+          \ with AUC={auc:.3f}\")\n    # In real setup this would kubectl apply /\
+          \ create a KServe InferenceService.\n    return f\"deployed_auc_{auc:.3f}\"\
+          \n\n"
+        image: python:3.10
+    exec-evaluate-op:
+      container:
+        args:
+        - --executor_input
+        - '{{$}}'
+        - --function_to_execute
+        - evaluate_op
+        command:
+        - sh
+        - -c
+        - "\nif ! [ -x \"$(command -v pip)\" ]; then\n    python3 -m ensurepip ||\
+          \ python3 -m ensurepip --user || apt-get install python3-pip\nfi\n\nPIP_DISABLE_PIP_VERSION_CHECK=1\
+          \ python3 -m pip install --quiet --no-warn-script-location 'numpy' 'scikit-learn'\
+          \ 'joblib'  &&  python3 -m pip install --quiet --no-warn-script-location\
+          \ 'kfp==2.16.0' '--no-deps' 'typing-extensions>=3.7.4,<5; python_version<\"\
+          3.9\"' && \"$0\" \"$@\"\n"
+        - sh
+        - -ec
+        - 'program_path=$(mktemp -d)
+
+
+          printf "%s" "$0" > "$program_path/ephemeral_component.py"
+
+          _KFP_RUNTIME=true python3 -m kfp.dsl.executor_main                         --component_module_path                         "$program_path/ephemeral_component.py"                         "$@"
+
+          '
+        - "\nimport kfp\nfrom kfp import dsl\nfrom kfp.dsl import *\nfrom typing import\
+          \ *\n\ndef evaluate_op(model_in: dsl.InputPath(\"Model\")) -> float:\n \
+          \   \"\"\"Task: Evaluation. Returns AUC (used by conditional deploy gate).\"\
+          \"\"\n    import joblib\n    from sklearn.metrics import (precision_score,\
+          \ recall_score,\n                                 f1_score, roc_auc_score)\n\
+          \    bundle = joblib.load(model_in)\n    m, X_te, y_te = bundle[\"model\"\
+          ], bundle[\"X_te\"], bundle[\"y_te\"]\n    prob = m.predict_proba(X_te)[:,\
+          \ 1]\n    pred = (prob > 0.5).astype(int)\n    print({\n        \"precision\"\
+          : float(precision_score(y_te, pred, zero_division=0)),\n        \"recall\"\
+          :    float(recall_score(y_te, pred, zero_division=0)),\n        \"f1\":\
+          \        float(f1_score(y_te, pred, zero_division=0)),\n        \"auc_roc\"\
+          :   float(roc_auc_score(y_te, prob)),\n    })\n    return float(roc_auc_score(y_te,\
+          \ prob))\n\n"
+        image: python:3.10
+    exec-ingest-op:
+      container:
+        args:
+        - --executor_input
+        - '{{$}}'
+        - --function_to_execute
+        - ingest_op
+        command:
+        - sh
+        - -c
+        - "\nif ! [ -x \"$(command -v pip)\" ]; then\n    python3 -m ensurepip ||\
+          \ python3 -m ensurepip --user || apt-get install python3-pip\nfi\n\nPIP_DISABLE_PIP_VERSION_CHECK=1\
+          \ python3 -m pip install --quiet --no-warn-script-location 'pandas' 'numpy'\
+          \ 'scikit-learn'  &&  python3 -m pip install --quiet --no-warn-script-location\
+          \ 'kfp==2.16.0' '--no-deps' 'typing-extensions>=3.7.4,<5; python_version<\"\
+          3.9\"' && \"$0\" \"$@\"\n"
+        - sh
+        - -ec
+        - 'program_path=$(mktemp -d)
+
+
+          printf "%s" "$0" > "$program_path/ephemeral_component.py"
+
+          _KFP_RUNTIME=true python3 -m kfp.dsl.executor_main                         --component_module_path                         "$program_path/ephemeral_component.py"                         "$@"
+
+          '
+        - "\nimport kfp\nfrom kfp import dsl\nfrom kfp.dsl import *\nfrom typing import\
+          \ *\n\ndef ingest_op(data_path: str, out_csv: dsl.OutputPath(\"Dataset\"\
+          )) -> None:\n    \"\"\"Task: Data Ingestion. Loads CSV or generates synthetic\
+          \ fallback.\"\"\"\n    import os, pandas as pd, numpy as np\n    from sklearn.datasets\
+          \ import make_classification\n    if os.path.exists(data_path):\n      \
+          \  df = pd.read_csv(data_path)\n    else:\n        X, y = make_classification(n_samples=5000,\
+          \ n_features=20,\n                                   weights=[0.97, 0.03],\
+          \ random_state=42)\n        df = pd.DataFrame(X, columns=[f\"V{i}\" for\
+          \ i in range(20)])\n        df[\"isFraud\"] = y\n    df.to_csv(out_csv,\
+          \ index=False)\n\n"
+        image: python:3.10
+    exec-preprocess-op:
+      container:
+        args:
+        - --executor_input
+        - '{{$}}'
+        - --function_to_execute
+        - preprocess_op
+        command:
+        - sh
+        - -c
+        - "\nif ! [ -x \"$(command -v pip)\" ]; then\n    python3 -m ensurepip ||\
+          \ python3 -m ensurepip --user || apt-get install python3-pip\nfi\n\nPIP_DISABLE_PIP_VERSION_CHECK=1\
+          \ python3 -m pip install --quiet --no-warn-script-location 'pandas' 'numpy'\
+          \ 'scikit-learn'  &&  python3 -m pip install --quiet --no-warn-script-location\
+          \ 'kfp==2.16.0' '--no-deps' 'typing-extensions>=3.7.4,<5; python_version<\"\
+          3.9\"' && \"$0\" \"$@\"\n"
+        - sh
+        - -ec
+        - 'program_path=$(mktemp -d)
+
+
+          printf "%s" "$0" > "$program_path/ephemeral_component.py"
+
+          _KFP_RUNTIME=true python3 -m kfp.dsl.executor_main                         --component_module_path                         "$program_path/ephemeral_component.py"                         "$@"
+
+          '
+        - "\nimport kfp\nfrom kfp import dsl\nfrom kfp.dsl import *\nfrom typing import\
+          \ *\n\ndef preprocess_op(in_csv: dsl.InputPath(\"Dataset\"),\n         \
+          \         out_npz: dsl.OutputPath(\"Dataset\")) -> None:\n    \"\"\"Task:\
+          \ Preprocessing + Feature Engineering.\"\"\"\n    import pandas as pd, numpy\
+          \ as np\n    from sklearn.preprocessing import StandardScaler\n    df =\
+          \ pd.read_csv(in_csv)\n    y = df[\"isFraud\"].astype(int).values\n    X\
+          \ = df.drop(columns=[\"isFraud\"])\n    for c in X.select_dtypes(include=[np.number]).columns:\n\
+          \        X[c] = X[c].fillna(X[c].median())\n    scaler = StandardScaler()\n\
+          \    Xs = scaler.fit_transform(X.select_dtypes(include=[np.number]))\n \
+          \   np.savez(out_npz, X=Xs.astype(np.float32), y=y)\n\n"
+        image: python:3.10
+    exec-train-op:
+      container:
+        args:
+        - --executor_input
+        - '{{$}}'
+        - --function_to_execute
+        - train_op
+        command:
+        - sh
+        - -c
+        - "\nif ! [ -x \"$(command -v pip)\" ]; then\n    python3 -m ensurepip ||\
+          \ python3 -m ensurepip --user || apt-get install python3-pip\nfi\n\nPIP_DISABLE_PIP_VERSION_CHECK=1\
+          \ python3 -m pip install --quiet --no-warn-script-location 'numpy' 'scikit-learn'\
+          \ 'xgboost' 'joblib'  &&  python3 -m pip install --quiet --no-warn-script-location\
+          \ 'kfp==2.16.0' '--no-deps' 'typing-extensions>=3.7.4,<5; python_version<\"\
+          3.9\"' && \"$0\" \"$@\"\n"
+        - sh
+        - -ec
+        - 'program_path=$(mktemp -d)
+
+
+          printf "%s" "$0" > "$program_path/ephemeral_component.py"
+
+          _KFP_RUNTIME=true python3 -m kfp.dsl.executor_main                         --component_module_path                         "$program_path/ephemeral_component.py"                         "$@"
+
+          '
+        - "\nimport kfp\nfrom kfp import dsl\nfrom kfp.dsl import *\nfrom typing import\
+          \ *\n\ndef train_op(in_npz: dsl.InputPath(\"Dataset\"),\n             model_out:\
+          \ dsl.OutputPath(\"Model\"),\n             model_type: str = \"xgboost\"\
+          ) -> None:\n    \"\"\"Task: Training. Parameterized by model_type.\"\"\"\
+          \n    import numpy as np, joblib, xgboost as xgb\n    from sklearn.ensemble\
+          \ import RandomForestClassifier\n    from sklearn.model_selection import\
+          \ train_test_split\n    d = np.load(in_npz)\n    X, y = d[\"X\"], d[\"y\"\
+          ]\n    X_tr, X_te, y_tr, y_te = train_test_split(\n        X, y, test_size=0.25,\
+          \ stratify=y, random_state=42)\n    pos, neg = (y_tr == 1).sum(), (y_tr\
+          \ == 0).sum()\n    if model_type == \"xgboost\":\n        m = xgb.XGBClassifier(\n\
+          \            n_estimators=200, max_depth=6, learning_rate=0.1,\n       \
+          \     scale_pos_weight=neg / max(pos, 1),\n            eval_metric=\"auc\"\
+          , random_state=42)\n    else:\n        m = RandomForestClassifier(\n   \
+          \         n_estimators=200, class_weight=\"balanced\", random_state=42)\n\
+          \    m.fit(X_tr, y_tr)\n    joblib.dump({\"model\": m, \"X_te\": X_te, \"\
+          y_te\": y_te}, model_out)\n\n"
+        image: python:3.10
+        resources:
+          cpuLimit: 2.0
+          memoryLimit: 4.294967296
+          resourceCpuLimit: '2'
+          resourceMemoryLimit: 4Gi
+    exec-validate-op:
+      container:
+        args:
+        - --executor_input
+        - '{{$}}'
+        - --function_to_execute
+        - validate_op
+        command:
+        - sh
+        - -c
+        - "\nif ! [ -x \"$(command -v pip)\" ]; then\n    python3 -m ensurepip ||\
+          \ python3 -m ensurepip --user || apt-get install python3-pip\nfi\n\nPIP_DISABLE_PIP_VERSION_CHECK=1\
+          \ python3 -m pip install --quiet --no-warn-script-location 'pandas'  &&\
+          \  python3 -m pip install --quiet --no-warn-script-location 'kfp==2.16.0'\
+          \ '--no-deps' 'typing-extensions>=3.7.4,<5; python_version<\"3.9\"' && \"\
+          $0\" \"$@\"\n"
+        - sh
+        - -ec
+        - 'program_path=$(mktemp -d)
+
+
+          printf "%s" "$0" > "$program_path/ephemeral_component.py"
+
+          _KFP_RUNTIME=true python3 -m kfp.dsl.executor_main                         --component_module_path                         "$program_path/ephemeral_component.py"                         "$@"
+
+          '
+        - "\nimport kfp\nfrom kfp import dsl\nfrom kfp.dsl import *\nfrom typing import\
+          \ *\n\ndef validate_op(in_csv: dsl.InputPath(\"Dataset\")) -> dict:\n  \
+          \  \"\"\"Task: Data Validation. Returns schema/quality report.\"\"\"\n \
+          \   import pandas as pd\n    df = pd.read_csv(in_csv)\n    assert \"isFraud\"\
+          \ in df.columns, \"Target missing\"\n    return {\n        \"rows\": len(df),\n\
+          \        \"cols\": int(df.shape[1]),\n        \"missing_pct\": float(df.isna().mean().mean()\
+          \ * 100),\n        \"fraud_rate\": float(df[\"isFraud\"].mean()),\n    }\n\
+          \n"
+        image: python:3.10
+pipelineInfo:
+  description: End-to-end fraud detection with conditional deploy + retries.
+  name: fraud-detection-pipeline
+root:
+  dag:
+    tasks:
+      condition-1:
+        componentRef:
+          name: comp-condition-1
+        dependentTasks:
+        - evaluate-op
+        inputs:
+          parameters:
+            pipelinechannel--auc_threshold:
+              componentInputParameter: auc_threshold
+            pipelinechannel--evaluate-op-Output:
+              taskOutputParameter:
+                outputParameterKey: Output
+                producerTask: evaluate-op
+        taskInfo:
+          name: auc-gate
+        triggerPolicy:
+          condition: inputs.parameter_values['pipelinechannel--evaluate-op-Output']
+            >= inputs.parameter_values['pipelinechannel--auc_threshold']
+      evaluate-op:
+        cachingOptions:
+          enableCache: true
+        componentRef:
+          name: comp-evaluate-op
+        dependentTasks:
+        - train-op
+        inputs:
+          artifacts:
+            model_in:
+              taskOutputArtifact:
+                outputArtifactKey: model_out
+                producerTask: train-op
+        taskInfo:
+          name: evaluate-op
+      ingest-op:
+        cachingOptions:
+          enableCache: true
+        componentRef:
+          name: comp-ingest-op
+        inputs:
+          parameters:
+            data_path:
+              componentInputParameter: data_path
+        retryPolicy:
+          backoffDuration: 0s
+          backoffFactor: 2.0
+          backoffMaxDuration: 3600s
+          maxRetryCount: 2
+        taskInfo:
+          name: ingest-op
+      preprocess-op:
+        cachingOptions:
+          enableCache: true
+        componentRef:
+          name: comp-preprocess-op
+        dependentTasks:
+        - ingest-op
+        inputs:
+          artifacts:
+            in_csv:
+              taskOutputArtifact:
+                outputArtifactKey: out_csv
+                producerTask: ingest-op
+        retryPolicy:
+          backoffDuration: 0s
+          backoffFactor: 2.0
+          backoffMaxDuration: 3600s
+          maxRetryCount: 2
+        taskInfo:
+          name: preprocess-op
+      train-op:
+        cachingOptions:
+          enableCache: true
+        componentRef:
+          name: comp-train-op
+        dependentTasks:
+        - preprocess-op
+        inputs:
+          artifacts:
+            in_npz:
+              taskOutputArtifact:
+                outputArtifactKey: out_npz
+                producerTask: preprocess-op
+          parameters:
+            model_type:
+              componentInputParameter: model_type
+        retryPolicy:
+          backoffDuration: 0s
+          backoffFactor: 2.0
+          backoffMaxDuration: 3600s
+          maxRetryCount: 2
+        taskInfo:
+          name: train-op
+      validate-op:
+        cachingOptions:
+          enableCache: true
+        componentRef:
+          name: comp-validate-op
+        dependentTasks:
+        - ingest-op
+        inputs:
+          artifacts:
+            in_csv:
+              taskOutputArtifact:
+                outputArtifactKey: out_csv
+                producerTask: ingest-op
+        retryPolicy:
+          backoffDuration: 0s
+          backoffFactor: 2.0
+          backoffMaxDuration: 3600s
+          maxRetryCount: 2
+        taskInfo:
+          name: validate-op
+  inputDefinitions:
+    parameters:
+      auc_threshold:
+        defaultValue: 0.8
+        isOptional: true
+        parameterType: NUMBER_DOUBLE
+      data_path:
+        defaultValue: /data/train_transaction.csv
+        isOptional: true
+        parameterType: STRING
+      model_type:
+        defaultValue: xgboost
+        isOptional: true
+        parameterType: STRING
+schemaVersion: 2.1.0
+sdkVersion: kfp-2.16.0

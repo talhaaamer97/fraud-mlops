@@ -1,0 +1,18 @@
+# Alertmanager routes recall/drift alerts to the CI/CD webhook receiver
+
+route:
+  receiver: default
+  group_by: [alertname]
+  routes:
+    - matchers: [action="retrain"]
+      receiver: cicd-webhook
+
+receivers:
+  - name: default
+    # slack_configs / email_configs go here
+    webhook_configs: []
+
+  - name: cicd-webhook
+    webhook_configs:
+      - url: "http://alert-webhook:8080/alert"
+        send_resolved: false

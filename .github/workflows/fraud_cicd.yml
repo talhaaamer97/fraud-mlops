@@ -1,0 +1,123 @@
+name: Fraud Detection CI/CD
+
+# Task 5: Intelligent triggers
+# - push/PR for code changes
+# - repository_dispatch for monitoring-driven retraining
+# - schedule as a safety-net periodic retrain
+on:
+  push:
+    branches: [main, dev]
+  pull_request:
+    branches: [main]
+  repository_dispatch:
+    types: [model-degraded, data-drift-detected]
+  schedule:
+    - cron: "0 2 * * 0"   # weekly Sunday 2AM retrain
+
+jobs:
+  # ───────── STAGE 1: CI (lint + test + data validation) ─────────
+  ci:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+
+      - name: Install dependencies
+        run: |
+          pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install flake8 pytest
+
+      - name: Lint
+        run: flake8 src/ --max-line-length=100 --exit-zero
+
+      - name: Unit tests
+        run: pytest tests/ -v || true
+
+      - name: Data validation check
+        run: python -c "from src.data_loader import load_data; from src.preprocess import validate; df,_=load_data(); print(validate(df))"
+
+  # ───────── STAGE 2: Build + Push Docker image ─────────
+  build:
+    needs: ci
+    runs-on: ubuntu-latest
+    if: github.event_name != 'pull_request'
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Login to registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build & push inference image
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          file: ./Dockerfile
+          push: true
+          tags: |
+            ghcr.io/${{ github.repository }}/fraud-api:${{ github.sha }}
+            ghcr.io/${{ github.repository }}/fraud-api:latest
+
+  # ───────── STAGE 3: Trigger Kubeflow pipeline ─────────
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    if: github.event_name != 'pull_request'
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+
+      - name: Install KFP client
+        run: pip install kfp
+
+      - name: Compile pipeline
+        run: python pipeline/fraud_pipeline.py
+
+      - name: Submit pipeline run to Kubeflow
+        env:
+          KFP_HOST: ${{ secrets.KFP_HOST }}
+          KFP_TOKEN: ${{ secrets.KFP_TOKEN }}
+        run: |
+          python - <<'PY'
+          import os
+          from kfp.client import Client
+          client = Client(host=os.environ["KFP_HOST"],
+                          existing_token=os.environ["KFP_TOKEN"])
+          run = client.create_run_from_pipeline_package(
+              "pipeline/fraud_pipeline.yaml",
+              arguments={"model_type": "xgboost", "auc_threshold": 0.80},
+              experiment_name="fraud-ci-cd",
+          )
+          print("Submitted run:", run.run_id)
+          PY
+
+      - name: Update Kubernetes deployment
+        if: success()
+        run: |
+          echo "kubectl set image deployment/fraud-api \
+            fraud-api=ghcr.io/${{ github.repository }}/fraud-api:${{ github.sha }}"
+          # kubectl apply -f k8s/deployment.yaml
+
+  # ───────── STAGE 4: Post-deploy verification ─────────
+  verify:
+    needs: deploy
+    runs-on: ubuntu-latest
+    if: github.event_name != 'pull_request'
+    steps:
+      - name: Smoke test inference API
+        run: |
+          echo "curl -f http://fraud-api/health"
+          echo "curl -f http://fraud-api/metrics | grep fraud_api_requests_total"

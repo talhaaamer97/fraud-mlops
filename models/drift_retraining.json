@@ -1,0 +1,26 @@
+{
+  "none": {
+    "retrains": 0,
+    "avg_recall": 0.1774713835025747,
+    "recall_stdev": 0.18638155089889355,
+    "final_recall": 0.0
+  },
+  "threshold": {
+    "retrains": 7,
+    "avg_recall": 0.34083694117586594,
+    "recall_stdev": 0.14715848035997858,
+    "final_recall": 0.1330166270783848
+  },
+  "periodic": {
+    "retrains": 2,
+    "avg_recall": 0.2069843167506831,
+    "recall_stdev": 0.16469033162809898,
+    "final_recall": 0.1330166270783848
+  },
+  "hybrid": {
+    "retrains": 7,
+    "avg_recall": 0.34083694117586594,
+    "recall_stdev": 0.14715848035997858,
+    "final_recall": 0.1330166270783848
+  }
+}

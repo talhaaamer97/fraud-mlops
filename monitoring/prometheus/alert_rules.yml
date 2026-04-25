@@ -1,0 +1,57 @@
+# Alert rules for fraud detection system (Task 6 D)
+
+groups:
+  - name: fraud_system_alerts
+    interval: 30s
+    rules:
+      # ── System: high latency ──
+      - alert: FraudAPIHighLatency
+        expr: histogram_quantile(0.95,
+                rate(fraud_api_request_latency_seconds_bucket[5m])) > 0.5
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Fraud API p95 latency above 500ms"
+          description: "p95 latency is {{ $value }}s for 5+ minutes."
+
+      # ── System: error rate spike ──
+      - alert: FraudAPIHighErrorRate
+        expr: rate(fraud_api_errors_total[5m])
+              / rate(fraud_api_requests_total[5m]) > 0.05
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Fraud API error rate above 5%"
+
+      # ── Model: recall degradation (triggers retraining) ──
+      - alert: FraudRecallLow
+        expr: fraud_recall_gauge < 0.60
+        for: 10m
+        labels:
+          severity: critical
+          action: retrain
+        annotations:
+          summary: "Fraud recall dropped below 0.60"
+          description: "Current recall {{ $value }}. Triggering retraining."
+
+      # ── Data: feature drift (triggers retraining) ──
+      - alert: FraudDataDrift
+        expr: max(fraud_feature_drift) > 0.25
+        for: 15m
+        labels:
+          severity: warning
+          action: retrain
+        annotations:
+          summary: "Feature drift detected (PSI > 0.25)"
+          description: "Feature {{ $labels.feature }} PSI = {{ $value }}"
+
+      # ── Resource: memory pressure ──
+      - alert: FraudAPIHighMemory
+        expr: process_resident_memory_bytes{job="fraud-api"} > 2e9
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Fraud API using > 2GB RAM"
